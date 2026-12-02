@@ -157,6 +157,7 @@ namespace chainshop_b.Services
                         AuthMethod = "wallet",
                         Name = "User",
                         UpdatedAt = DateTime.UtcNow,
+                        JoinedAt = DateTime.UtcNow,
                         LastLoginAt = DateTime.UtcNow
                     };
 
