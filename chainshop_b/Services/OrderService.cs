@@ -519,6 +519,11 @@ namespace chainshop_b.Services
                     firstItemImage = _context.TrOrderItems.Where(i => i.OrderId == x.Id && i.Product != null).Select(i => i.Product!.Image).FirstOrDefault(),
                     trackingNumber = x.TrackingNumber,
                     createdAt = x.CreatedAt.ToString("yyyy-MM-dd HH:mm:ss"),
+                    archivedAt = (x.Status == EscrowSyncService.StatusCompleted ||
+                                  x.Status == EscrowSyncService.StatusRefunded ||
+                                  x.Status == EscrowSyncService.StatusCancelled)
+                        ? (x.CompletedAt ?? x.UpdatedAt).ToString("yyyy-MM-dd HH:mm:ss")
+                        : null,
                     refundCount = x.RefundCount,
                     // syarat rating sama dengan ReviewService.IsOrderReviewable
                     isReviewable = x.Status == EscrowSyncService.StatusCompleted &&
@@ -528,13 +533,46 @@ namespace chainshop_b.Services
                 });
         }
 
+        // Lengkapi ringkasan nama & gambar produk untuk setiap order dalam 1 batch query (hindari N+1)
+        private async Task AttachOrderItems(List<GetOrderResponse> orders)
+        {
+            if (orders.Count == 0) return;
+
+            var orderIds = orders.Select(o => o.Id).ToList();
+            var rows = await _context.TrOrderItems
+                .Where(i => orderIds.Contains(i.OrderId))
+                .Select(i => new
+                {
+                    i.OrderId,
+                    Name = i.ProductNameSnapshot,
+                    Image = i.Product != null ? i.Product.Image : null
+                })
+                .ToListAsync();
+
+            var byOrder = rows
+                .GroupBy(r => r.OrderId)
+                .ToDictionary(
+                    g => g.Key,
+                    g => g.Select(r => new OrderSummaryItemResponse { name = r.Name, image = r.Image }).ToList());
+
+            foreach (var order in orders)
+            {
+                if (byOrder.TryGetValue(order.Id, out var list))
+                {
+                    order.items = list;
+                }
+            }
+        }
+
         public async Task<List<GetOrderResponse>> GetBuyerOrders(Guid userId, string? status)
         {
             try
             {
                 var query = _context.TrOrders.Where(x => x.BuyerId == userId);
                 if (!string.IsNullOrWhiteSpace(status)) query = query.Where(x => x.Status == status);
-                return await ProjectOrders(query).ToListAsync();
+                var orders = await ProjectOrders(query).ToListAsync();
+                await AttachOrderItems(orders);
+                return orders;
             }
             catch (Exception ex)
             {
@@ -550,7 +588,9 @@ namespace chainshop_b.Services
                 // order yang belum dibayar tidak ditampilkan ke seller
                 var query = _context.TrOrders.Where(x => x.SellerId == sellerId && x.Status != StatusPendingPayment);
                 if (!string.IsNullOrWhiteSpace(status)) query = query.Where(x => x.Status == status);
-                return await ProjectOrders(query).ToListAsync();
+                var orders = await ProjectOrders(query).ToListAsync();
+                await AttachOrderItems(orders);
+                return orders;
             }
             catch (Exception ex)
             {
