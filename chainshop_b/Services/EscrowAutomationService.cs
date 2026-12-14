@@ -15,7 +15,12 @@ namespace chainshop_b.Services
 
         // order yang aksinya gagal tidak dicoba lagi selama 30 menit (supaya tidak memblokir antrean)
         private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, DateTime> _failedAt = new();
+        // cooldown sapuan pasif supaya order lama tidak menembak Infura RPC setiap 5 menit
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, DateTime> _cancelledSweepAt = new();
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, DateTime> _shippedSweepAt = new();
         private static readonly TimeSpan RetryDelay = TimeSpan.FromMinutes(30);
+        private static readonly TimeSpan CancelledSweepDelay = TimeSpan.FromHours(6);
+        private static readonly TimeSpan ShippedSweepDelay = TimeSpan.FromHours(1);
         private static readonly TimeSpan UnpaidExpiry = TimeSpan.FromHours(24);
 
         public EscrowAutomationService(IServiceScopeFactory scopeFactory, IOptions<BlockchainOptions> options, ILogger<EscrowAutomationService> logger)
@@ -74,27 +79,39 @@ namespace chainshop_b.Services
                     .Take(200)
                     .ToListAsync(stoppingToken);
 
-                // order batal di database tanpa catatan refund: cek apakah deposit ternyata masuk onchain
+                // order batal di database tanpa catatan refund: cek berkala (maks 1x / 6 jam per order) apakah deposit masuk onchain
                 var since = now.AddDays(-7);
-                dueIds.AddRange(await context.TrOrders.AsNoTracking()
+                var cancelledSweepIds = await context.TrOrders.AsNoTracking()
                     .Where(x => x.OnchainOrderId != null && x.Status == EscrowSyncService.StatusCancelled &&
                                 x.SellerDeadlineAt == null && x.CreatedAt > since &&
                                 !context.TrEscrowTransactions.Any(e => e.OrderId == x.Id))
                     .OrderByDescending(x => x.CreatedAt)
                     .Select(x => x.Id)
                     .Take(20)
-                    .ToListAsync(stoppingToken));
+                    .ToListAsync(stoppingToken);
+                foreach (var id in cancelledSweepIds)
+                {
+                    if (_cancelledSweepAt.TryGetValue(id, out var last) && now - last < CancelledSweepDelay) continue;
+                    _cancelledSweepAt[id] = now;
+                    dueIds.Add(id);
+                }
 
-                // sapuan berkala: order yang barangnya sudah dikirim disinkronkan ulang (tanpa transaksi), supaya
-                // release / refund / claimStale yang tidak sempat dicatat backend tetap terbaca
+                // sapuan berkala: order yang barangnya sudah dikirim disinkronkan ulang (maks 1x / jam per order), supaya
+                // release / refund / claimStale yang tidak sempat dicatat backend tetap terbaca tanpa memboroskan RPC
                 var staleBefore = now.AddHours(-1);
-                dueIds.AddRange(await context.TrOrders.AsNoTracking()
+                var shippedSweepIds = await context.TrOrders.AsNoTracking()
                     .Where(x => x.OnchainOrderId != null && EscrowSyncService.ShippedStatuses.Contains(x.Status) &&
                                 x.UpdatedAt < staleBefore)
                     .OrderBy(x => x.UpdatedAt)
                     .Select(x => x.Id)
                     .Take(30)
-                    .ToListAsync(stoppingToken));
+                    .ToListAsync(stoppingToken);
+                foreach (var id in shippedSweepIds)
+                {
+                    if (_shippedSweepAt.TryGetValue(id, out var last) && now - last < ShippedSweepDelay) continue;
+                    _shippedSweepAt[id] = now;
+                    dueIds.Add(id);
+                }
                 dueIds = dueIds.Distinct().ToList();
 
                 var unpaidBefore = now - UnpaidExpiry;
