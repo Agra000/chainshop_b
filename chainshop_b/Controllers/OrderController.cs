@@ -22,10 +22,11 @@ namespace chainshop_b.Controllers
         // ===== Buyer =====
 
         // rincian per seller (harga barang, ongkir, estimasi gas ±) sebelum bayar
+        // jika productId diisi -> direct Buy Now tanpa menyentuh cart; jika kosong -> dari cart yang dipilih
         [HttpGet("checkout-preview")]
-        public async Task<IActionResult> GetCheckoutPreview([FromQuery] Guid userId)
+        public async Task<IActionResult> GetCheckoutPreview([FromQuery] Guid userId, [FromQuery] Guid? productId, [FromQuery] int? qty)
         {
-            var res = await _orderService.GetCheckoutPreview(userId);
+            var res = await _orderService.GetCheckoutPreview(userId, productId, qty);
             return Ok(new
             {
                 status = res.Status,

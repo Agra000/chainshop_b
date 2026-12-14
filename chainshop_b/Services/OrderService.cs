@@ -96,41 +96,87 @@ namespace chainshop_b.Services
 
         // ===== Checkout =====
 
+        private class CheckoutLineItem
+        {
+            public Guid ProductId;
+            public TrProducts Product = null!;
+            public int Quantity;
+            // null pada direct Buy Now; terisi pada checkout dari cart
+            public TrCartItems? CartItem;
+        }
+
         private class SellerGroup
         {
             public MsSellers Seller = null!;
-            public List<TrCartItems> Items = new();
+            public List<CheckoutLineItem> Items = new();
             public BigInteger ItemsTotalUnits;
             public BigInteger ShippingUnits;
             public BigInteger GasUnits;
         }
 
-        // validasi cart + hitung rincian per seller (harga barang, ongkir, estimasi gas dari smart contract)
-        private async Task<(string? error, List<SellerGroup> groups)> BuildSellerGroups(Guid userId)
+        // validasi item (dari cart atau direct Buy Now) + hitung rincian per seller (harga barang, ongkir, estimasi gas)
+        private async Task<(string? error, List<SellerGroup> groups)> BuildSellerGroups(Guid userId, Guid? directProductId = null, int? directQty = null)
         {
             var groups = new List<SellerGroup>();
+            List<CheckoutLineItem> lineItems;
 
-            var cartItems = await _context.TrCartItems
-                .Include(x => x.Product)
-                .ThenInclude(x => x!.Seller)
-                .Where(x => x.UserId == userId && x.IsSelected && x.Quantity > 0)
-                .ToListAsync();
-
-            if (!cartItems.Any()) return ("No item selected in cart", groups);
-
-            foreach (var item in cartItems)
+            if (directProductId.HasValue)
             {
-                if (item.Product == null || item.Product.Status != "active") return ("Some items are no longer available", groups);
-                if (item.Product.Stock < item.Quantity) return ($"Insufficient stock for {item.Product.Name}", groups);
-                if (item.Product.Seller == null) return ("Some items are no longer available", groups);
-                if (item.Product.Seller.UserId == userId) return ("You cannot buy your own product", groups);
+                var qty = directQty ?? 1;
+                if (qty < 1) return ("Invalid quantity", groups);
+
+                var product = await _context.TrProducts
+                    .Include(x => x.Seller)
+                    .FirstOrDefaultAsync(x => x.Id == directProductId.Value);
+
+                if (product == null || product.Status != "active") return ("This product is no longer available", groups);
+                if (product.Stock < qty) return ($"Insufficient stock for {product.Name}", groups);
+                if (product.Seller == null) return ("This product is no longer available", groups);
+                if (product.Seller.UserId == userId) return ("You cannot buy your own product", groups);
+
+                lineItems = new List<CheckoutLineItem>
+                {
+                    new CheckoutLineItem
+                    {
+                        ProductId = product.Id,
+                        Product = product,
+                        Quantity = qty,
+                        CartItem = null
+                    }
+                };
+            }
+            else
+            {
+                var cartItems = await _context.TrCartItems
+                    .Include(x => x.Product)
+                    .ThenInclude(x => x!.Seller)
+                    .Where(x => x.UserId == userId && x.IsSelected && x.Quantity > 0)
+                    .ToListAsync();
+
+                if (!cartItems.Any()) return ("No item selected in cart", groups);
+
+                foreach (var item in cartItems)
+                {
+                    if (item.Product == null || item.Product.Status != "active") return ("Some items are no longer available", groups);
+                    if (item.Product.Stock < item.Quantity) return ($"Insufficient stock for {item.Product.Name}", groups);
+                    if (item.Product.Seller == null) return ("Some items are no longer available", groups);
+                    if (item.Product.Seller.UserId == userId) return ("You cannot buy your own product", groups);
+                }
+
+                lineItems = cartItems.Select(x => new CheckoutLineItem
+                {
+                    ProductId = x.ProductId,
+                    Product = x.Product!,
+                    Quantity = x.Quantity,
+                    CartItem = x
+                }).ToList();
             }
 
             var gasCache = new Dictionary<int, BigInteger>();
             var shippingUnits = BlockchainService.ToUnits(_chain.ShippingFee);
 
             // 1 order per seller, karena escrow di-release ke wallet masing-masing seller
-            foreach (var group in cartItems.GroupBy(x => x.Product!.SellerId))
+            foreach (var group in lineItems.GroupBy(x => x.Product.SellerId))
             {
                 var items = group.ToList();
                 var itemCount = items.Count;
@@ -144,10 +190,10 @@ namespace chainshop_b.Services
 
                 groups.Add(new SellerGroup
                 {
-                    Seller = items.First().Product!.Seller!,
+                    Seller = items.First().Product.Seller!,
                     Items = items,
                     ItemsTotalUnits = items.Aggregate(BigInteger.Zero,
-                        (sum, x) => sum + BlockchainService.ToUnits(x.Product!.PriceIdr) * x.Quantity),
+                        (sum, x) => sum + BlockchainService.ToUnits(x.Product.PriceIdr) * x.Quantity),
                     ShippingUnits = shippingUnits,
                     GasUnits = gasUnits
                 });
@@ -156,13 +202,13 @@ namespace chainshop_b.Services
             return (null, groups);
         }
 
-        public async Task<CheckoutPreviewResponse> GetCheckoutPreview(Guid userId)
+        public async Task<CheckoutPreviewResponse> GetCheckoutPreview(Guid userId, Guid? productId = null, int? qty = null)
         {
             try
             {
                 if (!_chain.IsEnabled) return new CheckoutPreviewResponse { Status = false, Message = _chain.NotConfiguredMessage };
 
-                var (error, groups) = await BuildSellerGroups(userId);
+                var (error, groups) = await BuildSellerGroups(userId, productId, qty);
                 if (error != null) return new CheckoutPreviewResponse { Status = false, Message = error };
 
                 var res = new CheckoutPreviewResponse { Status = true, Message = "Success", escrowAddress = _chain.EscrowAddress };
@@ -214,7 +260,7 @@ namespace chainshop_b.Services
                 var address = await _context.MsAddresses.FirstOrDefaultAsync(x => x.Id == req.AddressId && x.UserId == userId);
                 if (address == null) return new CheckoutResponse { Status = false, Message = "Shipping address not found" };
 
-                var (error, groups) = await BuildSellerGroups(userId);
+                var (error, groups) = await BuildSellerGroups(userId, req.ProductId, req.Quantity);
                 if (error != null) return new CheckoutResponse { Status = false, Message = error };
 
                 var result = new CheckoutResponse
@@ -286,7 +332,16 @@ namespace chainshop_b.Services
                     });
                 }
 
-                _context.TrCartItems.RemoveRange(groups.SelectMany(x => x.Items));
+                var cartItemsToRemove = groups
+                    .SelectMany(x => x.Items)
+                    .Where(x => x.CartItem != null)
+                    .Select(x => x.CartItem!)
+                    .ToList();
+
+                if (cartItemsToRemove.Count > 0)
+                {
+                    _context.TrCartItems.RemoveRange(cartItemsToRemove);
+                }
 
                 await _context.SaveChangesAsync();
                 await trx.CommitAsync();
@@ -352,6 +407,33 @@ namespace chainshop_b.Services
 
                 // Make an order -> order masuk ke order list seller (status dari state onchain)
                 await _sync.Apply(order, onchain, req.TxHash, userId, "Payment verified on-chain, money is held in escrow");
+
+                // Jika produk yang dibayar (mis. lewat Buy Now) kebetulan ada di cart user,
+                // kurangi qty-nya sesuai jumlah yang dibeli; hapus dari cart jika qty habis (<= 0).
+                var paidItems = await _context.TrOrderItems.Where(x => x.OrderId == order.Id).ToListAsync();
+                var paidProductIds = paidItems.Select(x => x.ProductId).Distinct().ToList();
+                if (paidProductIds.Count > 0)
+                {
+                    var matchingCart = await _context.TrCartItems
+                        .Where(x => x.UserId == userId && paidProductIds.Contains(x.ProductId))
+                        .ToListAsync();
+
+                    foreach (var cartItem in matchingCart)
+                    {
+                        var boughtQty = paidItems.Where(x => x.ProductId == cartItem.ProductId).Sum(x => x.Quantity);
+                        cartItem.Quantity -= boughtQty;
+                        if (cartItem.Quantity <= 0)
+                        {
+                            _context.TrCartItems.Remove(cartItem);
+                        }
+                        else
+                        {
+                            cartItem.UpdatedAt = DateTime.UtcNow;
+                            cartItem.UpdatedBy = userId;
+                        }
+                    }
+                }
+
                 await _context.SaveChangesAsync();
 
                 return new ResultMessageResponse
