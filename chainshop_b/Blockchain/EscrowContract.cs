@@ -8,7 +8,7 @@ namespace chainshop_b.Blockchain
     public class BlockchainOptions
     {
         public bool Enabled { get; set; } = true;
-        public string RpcUrl { get; set; } = "https://ethereum-sepolia-rpc.publicnode.com";
+        public string RpcUrl { get; set; } = "";
         public long ChainId { get; set; } = 11155111;
         public string EscrowAddress { get; set; } = "";
         public string MockUsdtAddress { get; set; } = "";

@@ -38,6 +38,9 @@ namespace chainshop_b.Services
                 _operatorWeb3 = new Web3(account, _options.RpcUrl);
                 _operatorAddress = account.Address;
             }
+
+            var rpcHost = Uri.TryCreate(_options.RpcUrl, UriKind.Absolute, out var rpcUri) ? rpcUri.Host : "(invalid)";
+            _logger.LogInformation("BlockchainService aktif pada ChainId {ChainId} via RPC host {RpcHost}", _options.ChainId, rpcHost);
         }
 
         public bool IsEnabled => _readWeb3 != null;
@@ -177,10 +180,15 @@ namespace chainshop_b.Services
             var receipt = await WaitForReceipt(txHash!);
             if (receipt == null) return (false, "Transaction is not mined yet, please try again in a moment", null);
             if (receipt.Status == null || receipt.Status.Value != 1) return (false, "Transaction failed on-chain", receipt);
-            if (!SameAddress(receipt.To, _options.EscrowAddress)) return (false, "Transaction is not sent to the escrow contract", receipt);
-            if (expectedFrom != null && !SameAddress(receipt.From, expectedFrom))
+
+            // Mendukung wallet EOA biasa (receipt.To == EscrowAddress) maupun MetaMask Smart Account / EIP-7702
+            // (receipt.To ke DelegationManager, tetapi event sah tetap dipancarkan langsung oleh EscrowAddress di receipt.Logs).
+            var touchesEscrow = SameAddress(receipt.To, _options.EscrowAddress) || ReceiptHasEscrowLog(receipt);
+            if (!touchesEscrow)
             {
-                return (false, "Transaction is sent from a different wallet", receipt);
+                _logger.LogWarning("VerifyEscrowTx gagal: tx {TxHash} (to={To}) tidak berinteraksi dengan escrow {Escrow}",
+                    txHash, receipt.To, _options.EscrowAddress);
+                return (false, "Transaction is not sent to the escrow contract", receipt);
             }
 
             if (eventSignatures.Length > 0 && !eventSignatures.Any(sig => ReceiptHasEvent(receipt, sig, onchainOrderId)))
@@ -188,7 +196,55 @@ namespace chainshop_b.Services
                 return (false, "Transaction does not contain the expected escrow event for this order", receipt);
             }
 
+            if (expectedFrom != null &&
+                !SameAddress(receipt.From, expectedFrom) &&
+                !ReceiptEscrowEventMatchesActor(receipt, eventSignatures, onchainOrderId, expectedFrom))
+            {
+                return (false, "Transaction is sent from a different wallet", receipt);
+            }
+
             return (true, "OK", receipt);
+        }
+
+        private bool ReceiptHasEscrowLog(TransactionReceipt receipt)
+        {
+            JArray logs = receipt.Logs ?? new JArray();
+            foreach (var log in logs)
+            {
+                if (SameAddress(log["address"]?.ToString(), _options.EscrowAddress)) return true;
+            }
+            return false;
+        }
+
+        // Fallback untuk Smart Account / bundler (ERC-4337) ketika receipt.From adalah bundler,
+        // namun topik indexed ke-2 pada event escrow (seller / by) adalah wallet yang diharapkan.
+        private bool ReceiptEscrowEventMatchesActor(TransactionReceipt receipt, string[] eventSignatures, string onchainOrderId, string expectedActor)
+        {
+            var orderTopic = onchainOrderId.EnsureHexPrefix().ToLower();
+            var actorHex = expectedActor.Trim().ToLower().Replace("0x", "");
+            if (actorHex.Length != 40) return false;
+            var actorTopic = "0x" + actorHex.PadLeft(64, '0');
+            var expectedTopics = eventSignatures
+                .Select(sig => Sha3Keccack.Current.CalculateHash(sig).EnsureHexPrefix().ToLower())
+                .ToHashSet();
+
+            JArray logs = receipt.Logs ?? new JArray();
+            foreach (var log in logs)
+            {
+                if (!SameAddress(log["address"]?.ToString(), _options.EscrowAddress)) continue;
+                var topics = log["topics"] as JArray;
+                if (topics == null || topics.Count < 3) continue;
+                var t0 = topics[0]?.ToString().ToLower();
+                var t1 = topics[1]?.ToString().ToLower();
+                var t2 = topics[2]?.ToString().ToLower();
+                if ((expectedTopics.Count == 0 || (t0 != null && expectedTopics.Contains(t0))) &&
+                    t1 == orderTopic &&
+                    t2 == actorTopic)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         public bool ReceiptHasEvent(TransactionReceipt receipt, string eventSignature, string onchainOrderId)
